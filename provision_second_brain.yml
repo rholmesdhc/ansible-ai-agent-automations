@@ -1,0 +1,112 @@
+---
+- name: Provision Enterprise Second Brain Client Workspace Container
+  hosts: brain_workspace
+  become: yes
+  vars:
+    employee_username: "rholmes"
+    employee_public_key_path: "/mnt/c/Users/rholmes/.ssh/id_ed25519.pub"
+    vault_git_repo: "https://github.com/rholmes69/rholmes_second_brain.git"
+    vault_destination_path: "/home/rholmes/second-brain-vault"
+
+  tasks:
+    - name: 1. Update APT Package Cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: 2. Install Foundational System Dependencies
+      apt:
+        name:
+          - git
+          - curl
+          - build-essential
+          - ripgrep
+          - ufw
+        state: present
+
+    - name: 3. Add NodeSource GPG Key (Dearmored)
+      get_url:
+        url: https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
+        dest: /tmp/nodesource.key
+        mode: '0644'
+
+    - name: 4. Dearmor GPG Key into Apt Keyring
+      shell: gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg /tmp/nodesource.key
+      args:
+        creates: /etc/apt/keyrings/nodesource.gpg
+
+    - name: 5. Register NodeSource Node.js 22.x LTS Repository
+      apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main"
+        state: present
+        filename: nodesource
+
+    - name: 6. Install Node.js Engine
+      apt:
+        name: nodejs
+        state: present
+        update_cache: yes
+
+    - name: 7. Provision Isolated System User Account
+      user:
+        name: "{{ employee_username }}"
+        shell: /bin/bash
+        create_home: yes
+        groups: sudo
+        append: yes
+
+    - name: 8. Inject Employee Local Public Key for Hardened Access
+      authorized_key:
+        user: "{{ employee_username }}"
+        state: present
+        key: "{{ lookup('file', employee_public_key_path) }}"
+
+    - name: 9. Harden System OpenSSH Daemon Permissions
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+      loop:
+        - { regexp: '^PermitRootLogin', line: 'PermitRootLogin no' }
+        - { regexp: '^PasswordAuthentication', line: 'PasswordAuthentication no' }
+        - { regexp: '^PubkeyAuthentication', line: 'PubkeyAuthentication yes' }
+      notify: Restart SSH Daemon
+
+    - name: 10. Bootstrap Corporate Network Git Known Hosts (GitHub)
+      known_hosts:
+        name: github.com
+        key: "{{ lookup('pipe', 'ssh-keyscan github.com') }}"
+        state: present
+      become_user: "{{ employee_username }}"
+
+    - name: 11. Clone Departmental OKF Vault Spoke to Home Directory
+      git:
+        repo: "{{ vault_git_repo }}"
+        dest: "{{ vault_destination_path }}"
+        version: main
+        accept_hostkey: yes
+      become_user: "{{ employee_username }}"
+      ignore_errors: yes
+
+    - name: 12. Pre-Install Claude Code CLI Globally
+      npm:
+        name: "@anthropic-ai/claude-code"
+        global: yes
+        state: present
+
+    - name: 13. Enable Local Firewall and Expose SSH Port Only
+      ufw:
+        rule: allow
+        port: '22'
+        proto: tcp
+
+    - name: 14. Turn Firewall Enforcement ON
+      ufw:
+        state: enabled
+
+  handlers:
+    - name: Restart SSH Daemon
+      service:
+        name: ssh
+        state: restarted

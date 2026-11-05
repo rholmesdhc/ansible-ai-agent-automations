@@ -1,0 +1,15 @@
+# Secrets: real settings live only on the VMs; commit .env.example instead
+.env
+
+# Python bytecode
+__pycache__/
+
+# Model evaluation output (generated workbooks and raw answers)
+model-eval/results/
+
+# Personal Claude Code permissions
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+
+# Source documents (already filed in the vault)
+docs/*.docx

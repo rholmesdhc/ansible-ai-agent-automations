@@ -1,0 +1,2 @@
+pipecat-ai[runner,webrtc,silero,whisper,kokoro,mcp]==1.14.0
+python-dotenv

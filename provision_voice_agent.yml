@@ -1,0 +1,154 @@
+---
+# Deploys the Pipecat streaming voice agent (voice-agent/) to the Ollama VM.
+# Run from WSL Ubuntu (rholmes has no passwordless sudo on this VM, hence -K):
+#   ansible-playbook -i inventory.ini provision_voice_agent.yml -K
+- name: Provision Streaming Voice Agent on Ollama VM
+  hosts: ollama_host
+  become: yes
+  vars:
+    agent_user: "rholmes"
+    agent_dir: "/home/rholmes/voice-agent"
+    agent_port: 7860
+    whisper_model: "deepdml/faster-whisper-large-v3-turbo-ct2"
+    kokoro_voice: "af_heart"
+
+  tasks:
+    - name: 1. Check Free Space in the Ubuntu Volume Group
+      command: vgs --noheadings --units g -o vg_free ubuntu-vg
+      register: vg_free
+      changed_when: false
+
+    # The Ubuntu installer only allocated 49G of the 98G partition to /.
+    - name: 2. Grow Root Filesystem into Unallocated Space
+      command: lvextend -r -l +100%FREE /dev/ubuntu-vg/ubuntu-lv
+      when: vg_free.stdout | trim | regex_replace('[^0-9.]', '') | float > 1
+
+    - name: 3. Install Python venv Support
+      apt:
+        name:
+          - python3-venv
+          - python3-dev
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: 4. Create Voice Agent Directory
+      file:
+        path: "{{ agent_dir }}"
+        state: directory
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: '0755'
+
+    - name: 5. Copy Voice Agent Code
+      copy:
+        src: "voice-agent/{{ item }}"
+        dest: "{{ agent_dir }}/{{ item }}"
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: '0644'
+      loop:
+        - bot.py
+        - screen.py
+        - requirements.txt
+      notify: Restart voice agent
+
+    # Existing .env files are never overwritten. To turn on the tools on an older
+    # install, add the TICKETING_* and VAULT_* lines from .env.example by hand.
+    - name: 6. Create .env From Example (Never Overwrites Local Edits)
+      copy:
+        src: voice-agent/.env.example
+        dest: "{{ agent_dir }}/.env"
+        owner: "{{ agent_user }}"
+        group: "{{ agent_user }}"
+        mode: '0600'
+        force: no
+
+    - name: 7. Install Pipecat Into a Virtualenv
+      become_user: "{{ agent_user }}"
+      pip:
+        requirements: "{{ agent_dir }}/requirements.txt"
+        virtualenv: "{{ agent_dir }}/.venv"
+        virtualenv_command: python3 -m venv
+      notify: Restart voice agent
+
+    # --- Tool access (ticketing MCP on VM 103), same setup as Jack's host ---
+    # dhc.org is a public domain, so the UAT names must be pinned to VM 103.
+    - name: 7a. Pin Ticketing UAT Hostnames to VM 103
+      lineinfile:
+        path: /etc/hosts
+        regexp: 'mcp-uat\.ticketing\.dhc\.org'
+        line: "10.4.1.89  api-uat.ticketing.dhc.org uat.ticketing.dhc.org mcp-uat.ticketing.dhc.org  # IT ticketing UAT (VM 103) - dhc.org is a PUBLIC domain, keep this pin"
+
+    # Caddy on VM 103 uses its own internal CA; Python reads the system store.
+    - name: 7b. Trust Caddy's UAT Root Certificate
+      copy:
+        src: voice-agent/caddy-uat-root.crt
+        dest: /usr/local/share/ca-certificates/caddy-uat-root.crt
+        mode: '0644'
+      register: caddy_ca
+
+    - name: 7c. Update the System CA Store
+      command: update-ca-certificates
+      when: caddy_ca.changed
+
+    # The default context window silently drops tool descriptions.
+    - name: 7d. Create 16K-Context Model Variant for Tool Use
+      become_user: "{{ agent_user }}"
+      uri:
+        url: http://localhost:11434/api/create
+        method: POST
+        body_format: json
+        body: {model: qwen2.5-voice, from: "qwen2.5:7b-instruct", parameters: {num_ctx: 16384}, stream: false}
+        timeout: 300
+      changed_when: false
+
+    # Pre-download models so the first browser session doesn't stall for minutes.
+    - name: 8. Pre-download Whisper and Kokoro Models
+      become_user: "{{ agent_user }}"
+      # Python must start right after the opening quote: a leading space is an IndentationError.
+      command: >-
+        {{ agent_dir }}/.venv/bin/python -c "from faster_whisper import WhisperModel;
+        WhisperModel('{{ whisper_model }}', device='cpu', compute_type='int8');
+        from pipecat.services.kokoro.tts import KokoroTTSService;
+        KokoroTTSService(settings=KokoroTTSService.Settings(voice='{{ kokoro_voice }}'))"
+      args:
+        chdir: "{{ agent_dir }}"
+      changed_when: false
+
+    # Bound to localhost: browsers only allow microphone access on https or
+    # localhost, so reach it through an SSH tunnel (see README).
+    - name: 9. Install systemd Service
+      copy:
+        dest: /etc/systemd/system/voice-agent.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Pipecat streaming voice agent (Whisper -> Ollama -> Kokoro)
+          After=network-online.target ollama.service
+          Wants=network-online.target
+
+          [Service]
+          User={{ agent_user }}
+          WorkingDirectory={{ agent_dir }}
+          ExecStart={{ agent_dir }}/.venv/bin/python bot.py -t webrtc --host 127.0.0.1 --port {{ agent_port }}
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart voice agent
+
+    - name: 10. Enable and Start Voice Agent
+      systemd:
+        name: voice-agent
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+  handlers:
+    - name: Restart voice agent
+      systemd:
+        name: voice-agent
+        state: restarted
+        daemon_reload: yes

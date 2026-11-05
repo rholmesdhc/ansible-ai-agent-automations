@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Test-NetConnection -ComputerName 10.4.2.10 -Port 8080 -InformationLevel Detailed)",
+      "PowerShell(wsl hostname 2>&1)",
+      "PowerShell($env:COMPUTERNAME)"
+    ]
+  }
+}
