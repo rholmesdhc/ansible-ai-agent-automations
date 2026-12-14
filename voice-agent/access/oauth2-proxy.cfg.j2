@@ -1,0 +1,27 @@
+# Managed by provision_voice_access.yml. Microsoft (Entra ID) sign-in for the voice agent.
+# Who may sign in is controlled in Entra: the app's Enterprise application has
+# "Assignment required" = Yes, and only the assigned users/groups (the IT pilot) get in.
+# Secrets (client secret, cookie secret) come from /etc/oauth2-proxy/secrets.env.
+
+provider = "oidc"
+provider_display_name = "Microsoft (Delta Health Center)"
+oidc_issuer_url = "https://login.microsoftonline.com/{{ entra_tenant_id }}/v2.0"
+client_id = "{{ entra_client_id }}"
+scope = "openid email profile"
+# Entra puts the sign-in name (UPN) in preferred_username and doesn't send email_verified.
+oidc_email_claim = "preferred_username"
+insecure_oidc_allow_unverified_email = true
+email_domains = ["*"]
+
+http_address = "127.0.0.1:4180"
+reverse_proxy = true
+redirect_url = "https://{{ voice_hostname }}/oauth2/callback"
+upstreams = ["static://202"]
+set_xauthrequest = true
+skip_provider_button = true
+
+cookie_name = "_jarvis_auth"
+cookie_secure = true
+cookie_samesite = "lax"
+cookie_expire = "8h"
+cookie_refresh = "1h"

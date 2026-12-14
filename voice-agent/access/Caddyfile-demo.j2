@@ -1,0 +1,27 @@
+# Demo access to the voice agent over the LAN (managed by provision_voice_demo.yml).
+# Replaced by Caddyfile.j2 when provision_voice_access.yml (jarvis.dhc.org + Microsoft sign-in) runs.
+{
+	# No public CA can issue a certificate for a private IP, so Caddy runs its own small CA.
+	local_certs
+	skip_install_trust
+}
+
+https://{{ demo_ip }} {
+	tls internal
+
+	# Caddy's CA certificate, without the password: install it on a device to stop the warning.
+	handle /demo-ca.crt {
+		root * /var/lib/caddy/.local/share/caddy/pki/authorities/local
+		rewrite * /root.crt
+		header Content-Type application/x-x509-ca-cert
+		file_server
+	}
+
+	handle {
+		basicauth {
+			{{ demo_user }} {{ demo_password_hash }}
+		}
+		redir / /client/
+		reverse_proxy 127.0.0.1:{{ agent_port }}
+	}
+}

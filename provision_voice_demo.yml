@@ -1,0 +1,78 @@
+---
+# Quick LAN demo access to the voice agent, on the Ollama VM:
+#   browser --https--> Caddy :443 (shared demo password) --> voice agent 127.0.0.1:7860
+# WebRTC audio/video still flows directly between the browser and the VM over UDP.
+#
+# Stopgap until provision_voice_access.yml (jarvis.dhc.org + Microsoft sign-in) is ready;
+# that playbook replaces this Caddyfile. Ticket and vault tools stay on, so share the
+# password only with people who may use them.
+#
+# Run from WSL Ubuntu (asks for the demo password; it is hashed on the VM, never stored in clear):
+#   ansible-playbook -i inventory.ini provision_voice_demo.yml -K
+# Then open https://10.4.0.150 and accept the certificate warning once, or install
+# https://10.4.0.150/demo-ca.crt on the device to avoid it.
+- name: Provision demo HTTPS access for the voice agent
+  hosts: ollama_host
+  become: yes
+  vars:
+    demo_ip: "10.4.0.150"
+    demo_user: "demo"
+    agent_port: 7860
+  vars_prompt:
+    - name: demo_password
+      prompt: "Demo password for user 'demo' (12+ characters)"
+      private: yes
+      confirm: yes
+
+  tasks:
+    - name: 0. Check the Password Length
+      assert:
+        that: demo_password | length >= 12
+        fail_msg: "Use at least 12 characters for the demo password."
+      no_log: true
+
+    - name: 1. Install Caddy
+      apt:
+        name: caddy
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: 2. Hash the Demo Password
+      # argv form, so quotes or spaces in the password can't break the command
+      command:
+        argv: [caddy, hash-password, --plaintext, "{{ demo_password }}"]
+      register: demo_hash
+      changed_when: false
+      no_log: true
+
+    - name: 3. Caddyfile
+      template:
+        src: voice-agent/access/Caddyfile-demo.j2
+        dest: /etc/caddy/Caddyfile
+        owner: root
+        group: caddy
+        mode: '0640'
+        validate: caddy validate --adapter caddyfile --config %s
+      vars:
+        demo_password_hash: "{{ demo_hash.stdout | trim }}"
+      no_log: true
+      notify: Reload caddy
+
+    - name: 4. Firewall - Allow HTTP/HTTPS
+      command: "ufw allow {{ item }}/tcp"
+      loop: [80, 443]
+      register: ufw_out
+      changed_when: "'Skipping' not in ufw_out.stdout"
+
+    - name: 5. Enable and Start Caddy
+      systemd:
+        name: caddy
+        enabled: yes
+        state: started
+
+  handlers:
+    - name: Reload caddy
+      systemd:
+        name: caddy
+        state: reloaded

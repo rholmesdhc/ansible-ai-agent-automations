@@ -21,7 +21,7 @@
     sftp_user: "contractor"
     sftp_pubkey_file: "sftp/contractor.pub"
     sftp_expires: ""                 # e.g. 2027-06-30 to auto-lock the account on that date
-    contractor_ip: ""                # their public IP; empty = LAN-only until you know it
+    contractor_ip: ""                # their public IP or the FortiClient VPN pool (CIDR); empty = LAN-only
     lan_cidr: "10.4.0.0/21"
     dns_server: "10.4.0.20"
     staff_group: "sftpdata"          # admins in this group can read the uploads
@@ -29,8 +29,8 @@
   tasks:
     - name: 0. Check the Contractor IP Looks Valid
       assert:
-        that: contractor_ip == "" or (contractor_ip | regex_search('^\d{1,3}(\.\d{1,3}){3}$'))
-        fail_msg: "contractor_ip must be a single IPv4 address (no CIDR), or empty."
+        that: contractor_ip == "" or (contractor_ip is match('^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$'))
+        fail_msg: "contractor_ip must be an IPv4 address or CIDR (e.g. the VPN pool 10.212.134.0/24), or empty."
 
     - name: 1. Install Packages
       apt:
@@ -59,7 +59,10 @@
         home: "/home/{{ sftp_user }}"
         create_home: yes
         groups: [sftponly, "{{ staff_group }}"]
-        password: "!"                # locked password; key login only
+        password: "!"                # locked password on creation; key login only
+        # Only when the account is first created. Without this, every re-run re-locked a
+        # password set by sftp_password_test.yml (found 2026-12-09).
+        update_password: on_create
 
     - name: 4b. Account Expiry Date
       command: "chage -E {{ sftp_expires }} {{ sftp_user }}"
