@@ -50,6 +50,7 @@
       loop:
         - bot.py
         - screen.py
+        - avatar.py
         - requirements.txt
       notify: Restart voice agent
 

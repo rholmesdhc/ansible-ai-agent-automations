@@ -1,0 +1,202 @@
+---
+# SFTP drop box for an outside contractor, on VM 105 (sftp-01).
+#
+# No DMZ yet: the VM sits on the LAN (vmbr0), so it is locked down from the inside:
+#   - the contractor can only use SFTP, chrooted to /srv/sftp/<user>, keys only, no shell
+#   - ufw blocks every NEW outbound connection to the LAN except DNS (and replies to staff SSH)
+#   - inbound SSH only from the LAN and the contractor's public IP
+#   - fail2ban + unattended security upgrades
+# Pair it with the Proxmox VM firewall for VM 105 (a layer root on the VM can't turn off).
+#
+# Before the first run:
+#   1. Put the contractor's PUBLIC key in sftp/contractor.pub (never accept a private key).
+#   2. Add the VM to inventory.ini under [sftp_host].
+#   3. From WSL: ssh-copy-id -i /mnt/c/Users/rholmes/.ssh/id_ed25519.pub rholmes@<VM IP>   (one password prompt; the play turns passwords off)
+# Run from WSL Ubuntu:
+#   ansible-playbook -i inventory.ini provision_sftp.yml -K -e contractor_ip=<their public IP>
+- name: Provision the contractor SFTP server
+  hosts: sftp_host
+  become: yes
+  vars:
+    sftp_user: "contractor"
+    sftp_pubkey_file: "sftp/contractor.pub"
+    sftp_expires: ""                 # e.g. 2027-06-30 to auto-lock the account on that date
+    contractor_ip: ""                # their public IP or the FortiClient VPN pool (CIDR); empty = LAN-only
+    lan_cidr: "10.4.0.0/21"
+    dns_server: "10.4.0.20"
+    staff_group: "sftpdata"          # admins in this group can read the uploads
+
+  tasks:
+    - name: 0. Check the Contractor IP Looks Valid
+      assert:
+        that: contractor_ip == "" or (contractor_ip is match('^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$'))
+        fail_msg: "contractor_ip must be an IPv4 address or CIDR (e.g. the VPN pool 10.212.134.0/24), or empty."
+
+    - name: 1. Install Packages
+      apt:
+        name: [openssh-server, qemu-guest-agent, ufw, fail2ban, unattended-upgrades]
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: 2. Enable Guest Agent, fail2ban and Automatic Updates
+      systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: started
+      loop: [qemu-guest-agent, fail2ban, unattended-upgrades]
+
+    - name: 3. Groups
+      group:
+        name: "{{ item }}"
+        state: present
+      loop: [sftponly, "{{ staff_group }}"]
+
+    - name: 4. Contractor Account (no shell)
+      user:
+        name: "{{ sftp_user }}"
+        shell: /usr/sbin/nologin
+        home: "/home/{{ sftp_user }}"
+        create_home: yes
+        groups: [sftponly, "{{ staff_group }}"]
+        password: "!"                # locked password on creation; key login only
+        # Only when the account is first created. Without this, every re-run re-locked a
+        # password set by sftp_password_test.yml (found 2026-12-09).
+        update_password: on_create
+
+    - name: 4b. Account Expiry Date
+      command: "chage -E {{ sftp_expires }} {{ sftp_user }}"
+      when: sftp_expires != ""
+
+    - name: 5. Let the Admin Account Read Uploads
+      user:
+        name: "{{ ansible_user }}"
+        groups: ["{{ staff_group }}"]
+        append: yes
+
+    - name: 6. Chroot Root (must be root-owned, not writable by the contractor)
+      file:
+        path: "/srv/sftp/{{ sftp_user }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: 7. Upload Folder
+      file:
+        path: "/srv/sftp/{{ sftp_user }}/uploads"
+        state: directory
+        owner: "{{ sftp_user }}"
+        group: "{{ staff_group }}"
+        mode: '2770'
+
+    - name: 8. Check for the Contractor's Public Key
+      stat:
+        path: "{{ playbook_dir }}/{{ sftp_pubkey_file }}"
+      delegate_to: localhost
+      become: no
+      register: pubkey
+
+    - name: 9. Install the Contractor's Public Key
+      authorized_key:
+        user: "{{ sftp_user }}"
+        key: "{{ lookup('file', playbook_dir + '/' + sftp_pubkey_file) }}"
+        exclusive: yes
+      when: pubkey.stat.exists
+
+    - name: 10. sshd Privilege-Separation Dir (needed for config validation)
+      file:
+        path: /run/sshd
+        state: directory
+        mode: '0755'
+
+    - name: 11. sshd Hardening (keys only, no root, only admins and SFTP users)
+      copy:
+        dest: /etc/ssh/sshd_config.d/10-hardening.conf
+        content: |
+          # Managed by provision_sftp.yml
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          AllowGroups sudo sftponly
+          MaxAuthTries 3
+          LoginGraceTime 30
+          X11Forwarding no
+        owner: root
+        group: root
+        mode: '0644'
+        validate: sshd -t -f %s
+
+    - name: 12. SFTP-Only Jail for the Contractor
+      # In the main file, at the end: a Match block in an Include'd file at the top
+      # of sshd_config could swallow the settings that follow it.
+      blockinfile:
+        path: /etc/ssh/sshd_config
+        marker: "# {mark} provision_sftp.yml"
+        insertafter: EOF
+        block: |
+          Match Group sftponly
+              ChrootDirectory /srv/sftp/%u
+              ForceCommand internal-sftp -u 0007
+              AllowTcpForwarding no
+              AllowAgentForwarding no
+              PermitTunnel no
+              X11Forwarding no
+        validate: sshd -t -f %s
+
+    - name: 12b. Restart ssh to Load the Config
+      # Every run, before the firewall step: a re-run after an interrupted play would
+      # otherwise see no "changed" config and never restart sshd. Open sessions survive.
+      systemd:
+        name: ssh
+        state: restarted
+      changed_when: false
+
+    - name: 13. Firewall Rules
+      # Order matters: allow DNS to the DC before denying the rest of the LAN.
+      command: "ufw {{ item }}"
+      loop:
+        - "default deny incoming"
+        - "default deny outgoing"
+        - "allow in from {{ lan_cidr }} to any port 22 proto tcp"
+        - "allow out to {{ dns_server }} port 53"
+        - "deny out to {{ lan_cidr }}"
+        - "allow out 80/tcp"
+        - "allow out 443/tcp"
+        - "allow out 123/udp"
+        - "allow out 53"
+      register: ufw_rules
+      changed_when: "'Skipping' not in ufw_rules.stdout and 'already' not in ufw_rules.stdout and 'policy changed' not in ufw_rules.stdout"
+
+    - name: 14. Firewall - Contractor IP
+      command: "ufw allow in from {{ contractor_ip }} to any port 22 proto tcp"
+      when: contractor_ip != ""
+      register: ufw_contractor
+      changed_when: "'Skipping' not in ufw_contractor.stdout"
+
+    - name: 15. Enable Firewall
+      # Fire and forget: enabling ufw can cut Ansible's existing SSH connection,
+      # which left the first run hanging here. Reconnect afterwards.
+      command: ufw --force enable
+      async: 60
+      poll: 0
+      changed_when: false
+
+    - name: 15b. Reconnect After the Firewall Change
+      meta: reset_connection
+
+    - name: 15c. Wait Until SSH Answers Again
+      wait_for_connection:
+        delay: 3
+        timeout: 60
+
+    - name: 15d. Confirm the Firewall Is Active
+      command: ufw status
+      register: ufw_status
+      changed_when: false
+      failed_when: "'Status: active' not in ufw_status.stdout"
+
+    - name: 16. Reminder if the Contractor Key Is Missing
+      debug:
+        msg: "No {{ sftp_pubkey_file }} yet - the contractor can't log in until you add it and re-run."
+      when: not pubkey.stat.exists

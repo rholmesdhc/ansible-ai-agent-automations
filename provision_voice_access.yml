@@ -1,0 +1,230 @@
+---
+# HTTPS + Microsoft sign-in in front of the voice agent (IT pilot), on the Ollama VM.
+#   browser --https--> Caddy :443 --(forward_auth)--> oauth2-proxy :4180 --> Entra ID
+#                           \--> voice agent 127.0.0.1:7860 (Pipecat client + API)
+# WebRTC audio/video still flows directly between the browser and the VM over UDP.
+#
+# Before the first run (see voice-agent/README.md, "Staff access"):
+#   1. AD DNS:   jarvis.dhc.org  A  10.4.0.150
+#   2. Cert:     submit voice-agent/access/jarvis.dhc.org.csr to the AD CA and save the
+#                result as voice-agent/access/jarvis.dhc.org.crt (key stays on the VM)
+#   3. Entra:    app registration + assignment; set entra_client_id below
+# Run from WSL Ubuntu:
+#   ansible-playbook -i inventory.ini provision_voice_access.yml -K
+# The first run stops after writing /etc/oauth2-proxy/secrets.env; paste the client
+# secret into it on the VM (sudo nano), then run again.
+- name: Provision HTTPS + Microsoft sign-in for the voice agent
+  hosts: ollama_host
+  become: yes
+  # The first run stops on purpose (step 17); still apply the Caddy config it installed.
+  force_handlers: true
+  vars:
+    voice_hostname: "jarvis.dhc.org"
+    agent_user: "rholmes"
+    agent_port: 7860
+    entra_tenant_id: "416250f8-4124-4186-aa0f-de36303b8716"
+    entra_client_id: ""  # Application (client) ID of the "Jarvis Voice (pilot)" app registration
+    oauth2_proxy_version: "v7.15.5"
+    oauth2_proxy_sha256: "f63f94bf72c5f46ab002a0a275aa8b3cf19b4d828aed08a13978cb9a62c3a1fd"
+    cert_src: "voice-agent/access/{{ voice_hostname }}.crt"
+    key_src: "/home/{{ agent_user }}/voice-access/{{ voice_hostname }}.key"
+    secrets_file: /etc/oauth2-proxy/secrets.env
+    secret_placeholder: "PASTE-CLIENT-SECRET-HERE"
+
+  pre_tasks:
+    - name: 0a. Check the Entra client ID is set
+      assert:
+        that: entra_client_id | length > 0
+        fail_msg: "Set entra_client_id in provision_voice_access.yml (Entra > App registrations > Jarvis Voice (pilot) > Application (client) ID)."
+
+    - name: 0b. Check the certificate from the AD CA is in the repo
+      delegate_to: localhost
+      become: no
+      stat:
+        path: "{{ playbook_dir }}/{{ cert_src }}"
+      register: cert_local
+
+    - name: 0c. Stop if the certificate is missing
+      assert:
+        that: cert_local.stat.exists
+        fail_msg: "Missing {{ cert_src }}. Submit voice-agent/access/{{ voice_hostname }}.csr to DHC-SVR-MB-PLAZA01-CA (see README) and save the certificate there."
+
+  tasks:
+    # ---------- Caddy (HTTPS) ----------
+    - name: 1. Install Caddy
+      apt:
+        name: caddy
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: 2. Certificate Directory
+      file:
+        path: /etc/caddy/certs
+        state: directory
+        owner: root
+        group: caddy
+        mode: '0750'
+
+    - name: 3. Install Certificate (public, from the repo)
+      copy:
+        src: "{{ cert_src }}"
+        dest: "/etc/caddy/certs/{{ voice_hostname }}.crt"
+        owner: root
+        group: caddy
+        mode: '0644'
+      notify: Reload caddy
+
+    # The private key was generated on this VM and has never left it.
+    - name: 4. Install Private Key (generated on this VM)
+      copy:
+        src: "{{ key_src }}"
+        dest: "/etc/caddy/certs/{{ voice_hostname }}.key"
+        remote_src: yes
+        owner: root
+        group: caddy
+        mode: '0640'
+      notify: Reload caddy
+
+    - name: 5. Caddyfile
+      template:
+        src: voice-agent/access/Caddyfile.j2
+        dest: /etc/caddy/Caddyfile
+        mode: '0644'
+        validate: caddy validate --adapter caddyfile --config %s
+      notify: Reload caddy
+
+    - name: 6. Firewall - Allow HTTP/HTTPS
+      command: "ufw allow {{ item }}/tcp"
+      loop: [80, 443]
+      register: ufw_out
+      changed_when: "'Skipping' not in ufw_out.stdout"
+
+    # ---------- oauth2-proxy (Microsoft sign-in) ----------
+    - name: 7. oauth2-proxy System User
+      user:
+        name: oauth2-proxy
+        system: yes
+        shell: /usr/sbin/nologin
+        create_home: no
+
+    - name: 8. Download oauth2-proxy (pinned version, checksum verified)
+      get_url:
+        url: "https://github.com/oauth2-proxy/oauth2-proxy/releases/download/{{ oauth2_proxy_version }}/oauth2-proxy-{{ oauth2_proxy_version }}.linux-amd64.tar.gz"
+        dest: "/tmp/oauth2-proxy-{{ oauth2_proxy_version }}.tar.gz"
+        checksum: "sha256:{{ oauth2_proxy_sha256 }}"
+        mode: '0644'
+
+    - name: 9. Unpack oauth2-proxy
+      unarchive:
+        src: "/tmp/oauth2-proxy-{{ oauth2_proxy_version }}.tar.gz"
+        dest: /opt
+        remote_src: yes
+        creates: "/opt/oauth2-proxy-{{ oauth2_proxy_version }}.linux-amd64/oauth2-proxy"
+
+    - name: 10. Link oauth2-proxy Binary
+      file:
+        src: "/opt/oauth2-proxy-{{ oauth2_proxy_version }}.linux-amd64/oauth2-proxy"
+        dest: /usr/local/bin/oauth2-proxy
+        state: link
+      notify: Restart oauth2-proxy
+
+    - name: 11. oauth2-proxy Config Directory
+      file:
+        path: /etc/oauth2-proxy
+        state: directory
+        owner: root
+        group: oauth2-proxy
+        mode: '0750'
+
+    - name: 12. oauth2-proxy Config
+      template:
+        src: voice-agent/access/oauth2-proxy.cfg.j2
+        dest: /etc/oauth2-proxy/oauth2-proxy.cfg
+        owner: root
+        group: oauth2-proxy
+        mode: '0640'
+      notify: Restart oauth2-proxy
+
+    # Created once, never overwritten. The cookie secret is generated here and never
+    # printed; the client secret is pasted in by hand (see README).
+    - name: 13. Check for Secrets File
+      stat:
+        path: "{{ secrets_file }}"
+      register: secrets_stat
+
+    - name: 14. Create Secrets File (cookie secret generated, client secret placeholder)
+      shell: |
+        umask 077
+        {
+          echo "# oauth2-proxy secrets. Paste the Entra client secret below; never commit this file."
+          echo "OAUTH2_PROXY_CLIENT_SECRET={{ secret_placeholder }}"
+          echo "OAUTH2_PROXY_COOKIE_SECRET=$(openssl rand -base64 48 | tr -d '\n/+=' | cut -c1-32)"
+        } > {{ secrets_file }}
+      when: not secrets_stat.stat.exists
+      no_log: true
+
+    - name: 15. Is the Client Secret Filled In?
+      command: grep -q "{{ secret_placeholder }}" {{ secrets_file }}
+      register: placeholder_check
+      changed_when: false
+      failed_when: false
+
+    - name: 16. oauth2-proxy systemd Service
+      copy:
+        dest: /etc/systemd/system/oauth2-proxy.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=oauth2-proxy (Microsoft sign-in for the voice agent)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=oauth2-proxy
+          EnvironmentFile={{ secrets_file }}
+          ExecStart=/usr/local/bin/oauth2-proxy --config=/etc/oauth2-proxy/oauth2-proxy.cfg
+          Restart=on-failure
+          RestartSec=5
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart oauth2-proxy
+
+    - name: 17. Stop Here Until the Client Secret Is Pasted In
+      fail:
+        msg: >-
+          Almost done. On the VM run:  sudo nano {{ secrets_file }}
+          and replace {{ secret_placeholder }} with the Entra client secret value,
+          then run this playbook again.
+      when: placeholder_check.rc == 0
+
+    - name: 18. Enable and Start oauth2-proxy
+      systemd:
+        name: oauth2-proxy
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: 19. Enable and Start Caddy
+      systemd:
+        name: caddy
+        enabled: yes
+        state: started
+
+  handlers:
+    - name: Reload caddy
+      systemd:
+        name: caddy
+        state: reloaded
+
+    - name: Restart oauth2-proxy
+      systemd:
+        name: oauth2-proxy
+        state: restarted
+        daemon_reload: yes
+      when: placeholder_check is defined and placeholder_check.rc != 0

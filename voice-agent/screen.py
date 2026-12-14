@@ -8,6 +8,10 @@ the source of truth when the spoken answer is short (or wrong).
 
 Rendered with Pillow on the CPU and sent as the bot's video track; the output
 transport repeats the last image between updates.
+
+With a HeyGen avatar (AVATAR=heygen in .env) the avatar's video replaces the
+status face: it fills the screen, and when there is a fresh tool result the
+avatar moves to the left column and the card is drawn beside it.
 """
 
 import asyncio
@@ -16,6 +20,7 @@ import re
 import textwrap
 import time
 
+from loguru import logger
 from PIL import Image, ImageDraw, ImageFont
 
 from pipecat.frames.frames import (
@@ -68,6 +73,11 @@ CARD_X, CARD_Y, CARD_W, CARD_H = 330, 30, 600, 480
 WRAP = 52  # characters per card line at F_BODY
 MAX_LINES = 17
 
+# Avatar mode: how long a card stays up after a tool result, and where the
+# avatar sits (a portrait crop of its video) while the card is showing.
+CARD_SECS = 60
+AV_X, AV_Y, AV_W, AV_H = 20, 30, 290, 430
+
 
 def _plain(text: str) -> str:
     """Strip markdown so a note reads cleanly on screen."""
@@ -104,6 +114,8 @@ class Screen:
         ]
         self.known_ticket_ids: set[str] = set()
         self.last_ticket_change = 0.0  # time a create/update actually ran
+        self.card_time = 0.0  # when the card last changed (0 = still the welcome card)
+        self._backdrop: tuple[float, Image.Image] | None = None  # avatar mode: (card_time, image)
 
     # ----- state -----
     def set_status(self, status: str):
@@ -123,6 +135,7 @@ class Screen:
         if len(lines) > MAX_LINES:
             lines = lines[: MAX_LINES - 1] + ["…"]
         self.title, self.lines = title[:44], lines
+        self.card_time = time.time()
 
     def show_pending(self, function_name: str, args: dict):
         what = "Create this ticket?" if function_name == "create_ticket" else "Make this change?"
@@ -187,8 +200,11 @@ class Screen:
             d.text((cx, cy), "J", font=F_LOGO, fill=TEXT, anchor="mm")
         d.text((cx, cy + 135), label, font=F_LABEL, fill=colour, anchor="mm")
         d.text((cx, HEIGHT - 30), "JARVIS · Delta Health Center IT", font=F_SMALL, fill=MUTED, anchor="mm")
+        self._draw_card(d)
+        return img.tobytes()
 
-        # Card: the latest real tool result.
+    def _draw_card(self, d: ImageDraw.ImageDraw):
+        """The latest real tool result."""
         d.rounded_rectangle([CARD_X, CARD_Y, CARD_X + CARD_W, CARD_Y + CARD_H], radius=16, fill=PANEL)
         d.text((CARD_X + 24, CARD_Y + 20), self.title, font=F_TITLE, fill=TEXT)
         y = CARD_Y + 70
@@ -196,20 +212,63 @@ class Screen:
             fill = TEXT if line.lstrip().startswith(("#", "Title", "Status")) else MUTED if line.startswith("  ") else TEXT
             d.text((CARD_X + 24, y), line, font=F_BODY, fill=fill)
             y += 23
+
+    def render_avatar(self, frame: bytes, size: tuple[int, int], now: float) -> bytes:
+        """Avatar mode: one HeyGen video frame plus the status, and the card if fresh."""
+        avatar = Image.frombytes("RGB", size, frame)
+        label, colour = STATUS[self.status]
+
+        if self.card_time and now - self.card_time < CARD_SECS:
+            # Card up: the static part is drawn once per card, then each frame
+            # only pastes a portrait crop of the avatar into the left column.
+            if not self._backdrop or self._backdrop[0] != self.card_time:
+                bg = Image.new("RGB", (WIDTH, HEIGHT), BG)
+                self._draw_card(ImageDraw.Draw(bg))
+                self._backdrop = (self.card_time, bg)
+            img = self._backdrop[1].copy()
+            w, h = size
+            crop_w = min(w, int(h * AV_W / AV_H))
+            left = (w - crop_w) // 2
+            img.paste(avatar.crop((left, 0, left + crop_w, h)).resize((AV_W, AV_H), Image.BILINEAR), (AV_X, AV_Y))
+            d = ImageDraw.Draw(img)
+            d.text((AV_X + AV_W // 2, AV_Y + AV_H + 25), label, font=F_LABEL, fill=colour, anchor="mm")
+        else:
+            # No card: the avatar fills the screen, with a small status pill.
+            img = avatar if size == (WIDTH, HEIGHT) else avatar.resize((WIDTH, HEIGHT), Image.BILINEAR)
+            d = ImageDraw.Draw(img)
+            tw = int(d.textlength(label, font=F_SMALL))
+            d.rounded_rectangle([16, HEIGHT - 44, 16 + tw + 36, HEIGHT - 16], radius=14, fill=PANEL)
+            d.ellipse([28, HEIGHT - 35, 38, HEIGHT - 25], fill=colour)
+            d.text((46, HEIGHT - 30), label, font=F_SMALL, fill=TEXT, anchor="lm")
         return img.tobytes()
 
 
 class ScreenProcessor(FrameProcessor):
     """Sits just before transport.output(): follows the conversation's state and
-    sends the rendered screen as video, ~6 times a second while animating."""
+    sends the rendered screen as video, ~6 times a second while animating.
 
-    def __init__(self, screen: Screen, **kwargs):
+    With a HeyGen avatar, avatar_live() says whether the avatar is in the room.
+    While it is, nothing is drawn here: each avatar video frame coming from
+    upstream is decorated with the status and card. Otherwise the status face
+    is drawn as usual."""
+
+    def __init__(self, screen: Screen, avatar_live=None, **kwargs):
         super().__init__(**kwargs)
         self._screen = screen
+        self._avatar_live = avatar_live or (lambda: False)
         self._task: asyncio.Task | None = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+
+        if isinstance(frame, OutputImageRawFrame) and direction == FrameDirection.DOWNSTREAM and self._avatar_live():
+            try:
+                image = self._screen.render_avatar(frame.image, frame.size, time.time())
+                frame = OutputImageRawFrame(image=image, size=(WIDTH, HEIGHT), format="RGB")
+            except Exception as e:  # never lose the avatar over a drawing problem
+                logger.warning(f"Avatar overlay failed: {e}")
+            await self.push_frame(frame, direction)
+            return
 
         if isinstance(frame, (UserStartedSpeakingFrame, VADUserStartedSpeakingFrame)):
             self._screen.set_status("listening")
@@ -233,6 +292,9 @@ class ScreenProcessor(FrameProcessor):
 
     async def _draw_loop(self):
         while True:
+            if self._avatar_live():  # the avatar's own video is on screen
+                await asyncio.sleep(0.5)
+                continue
             image = self._screen.render(time.time())
             await self.push_frame(OutputImageRawFrame(image=image, size=(WIDTH, HEIGHT), format="RGB"))
             await asyncio.sleep(0.5 if self._screen.status == "idle" else 0.16)

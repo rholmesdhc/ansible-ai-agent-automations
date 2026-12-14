@@ -13,3 +13,9 @@ model-eval/results/
 
 # Source documents (already filed in the vault)
 docs/*.docx
+
+# Internal data exports (inventory lists etc.): keep off GitHub
+docs/*.csv
+
+# Certificate requests (regenerate from the key on the VM if needed)
+voice-agent/access/*.csr

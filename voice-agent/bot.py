@@ -86,6 +86,21 @@ TICKETING_MCP_API_KEY = os.getenv("TICKETING_MCP_API_KEY", "")
 VAULT_MCP_SSH_HOST = os.getenv("VAULT_MCP_SSH_HOST", "")  # e.g. rholmes@10.4.2.10
 VAULT_MCP_SSH_KEY = os.path.expanduser(os.getenv("VAULT_MCP_SSH_KEY", "~/.ssh/vault_mcp_ed25519"))
 
+# Optional HeyGen LiveAvatar (cloud). Off unless AVATAR=heygen and a key and
+# avatar ID are set. "LITE" mode: Kokoro still makes the voice; HeyGen only
+# receives that audio and returns the lip-synced video.
+AVATAR = os.getenv("AVATAR", "none").lower()
+HEYGEN_API_KEY = os.getenv("HEYGEN_API_KEY", "")
+HEYGEN_AVATAR_ID = os.getenv("HEYGEN_AVATAR_ID", "")
+HEYGEN_QUALITY = os.getenv("HEYGEN_QUALITY", "medium")  # low | medium | high | very_high
+# Cost cap per session, in seconds. Blank = the plan's own limit (120 s on the
+# entry plan); a value above the plan's limit makes HeyGen refuse the session.
+HEYGEN_MAX_SECONDS = int(os.getenv("HEYGEN_MAX_SECONDS") or 0) or None
+HEYGEN_SANDBOX = os.getenv("HEYGEN_SANDBOX", "0") == "1"
+USE_HEYGEN = AVATAR == "heygen" and bool(HEYGEN_API_KEY and HEYGEN_AVATAR_ID)
+if AVATAR == "heygen" and not USE_HEYGEN:
+    logger.warning("AVATAR=heygen but HEYGEN_API_KEY or HEYGEN_AVATAR_ID is empty; using the status face")
+
 GREETING = os.getenv("GREETING", "Hi, this is Jarvis. Ask me about tickets or anything in the vault.")
 
 # Tools that change data. Each needs a spoken confirmation (see _confirm_first).
@@ -125,11 +140,13 @@ transport_params = {
     "webrtc": lambda: TransportParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
-        # Bot video: the status face and info card from screen.py.
+        # Bot video: the status face and info card from screen.py, or the
+        # HeyGen avatar's live video with the card drawn beside it.
         video_out_enabled=True,
+        video_out_is_live=USE_HEYGEN,
         video_out_width=SCREEN_W,
         video_out_height=SCREEN_H,
-        video_out_framerate=6,
+        video_out_framerate=25 if USE_HEYGEN else 6,
     ),
 }
 
@@ -488,6 +505,34 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
     )
 
+    avatar, http_session = None, None
+    if USE_HEYGEN:
+        # Imported here so the default setup doesn't need the livekit package.
+        import aiohttp
+        from pipecat.services.heygen.api_liveavatar import (
+            LiveAvatarNewSessionRequest,
+            VideoEncoding,
+            VideoQuality,
+            VideoSettings,
+        )
+        from pipecat.services.heygen.client import ServiceType
+
+        from avatar import FallbackHeyGenVideoService
+
+        http_session = aiohttp.ClientSession()
+        avatar = FallbackHeyGenVideoService(
+            api_key=HEYGEN_API_KEY,
+            session=http_session,
+            service_type=ServiceType.LIVE_AVATAR,
+            session_request=LiveAvatarNewSessionRequest(
+                avatar_id=HEYGEN_AVATAR_ID,
+                video_settings=VideoSettings(encoding=VideoEncoding.H264, quality=VideoQuality(HEYGEN_QUALITY)),
+                is_sandbox=HEYGEN_SANDBOX,
+                max_session_duration=HEYGEN_MAX_SECONDS,
+            ),
+        )
+        logger.info(f"HeyGen avatar on ({HEYGEN_QUALITY}, max {HEYGEN_MAX_SECONDS or 'plan limit'}s)")
+
     pipeline = Pipeline(
         [
             transport.input(),
@@ -496,7 +541,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             llm,
             TicketClaimGuard(screen, context),
             tts,
-            ScreenProcessor(screen),
+            # The avatar takes Kokoro's audio and returns the same audio plus
+            # lip-synced video, which ScreenProcessor then decorates.
+            *([avatar] if avatar else []),
+            ScreenProcessor(screen, avatar_live=(lambda: avatar.live) if avatar else None),
             transport.output(),
             aggregators.assistant(),
         ]
@@ -526,7 +574,11 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         await worker.cancel()
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
-    await runner.run(worker)
+    try:
+        await runner.run(worker)
+    finally:
+        if http_session:
+            await http_session.close()
 
 
 async def bot(runner_args: RunnerArguments):

@@ -1,0 +1,29 @@
+# Managed by provision_voice_access.yml. HTTPS front door for the voice agent:
+# Microsoft sign-in (oauth2-proxy) first, then the Pipecat client and API.
+{{ voice_hostname }} {
+	# Certificate from DHC's internal AD CA (DHC-SVR-MB-PLAZA01-CA), trusted by domain PCs.
+	tls /etc/caddy/certs/{{ voice_hostname }}.crt /etc/caddy/certs/{{ voice_hostname }}.key
+
+	# Sign-in endpoints (login redirect, callback, sign-out).
+	handle /oauth2/* {
+		reverse_proxy 127.0.0.1:4180 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Uri {uri}
+		}
+	}
+
+	# Everything else needs a signed-in user who is assigned to the Entra app.
+	handle {
+		forward_auth 127.0.0.1:4180 {
+			uri /oauth2/auth
+			header_up X-Real-IP {remote_host}
+			copy_headers X-Auth-Request-User X-Auth-Request-Email
+			@unauthenticated status 401
+			handle_response @unauthenticated {
+				redir * /oauth2/sign_in?rd={scheme}://{host}{uri}
+			}
+		}
+		redir / /client/
+		reverse_proxy 127.0.0.1:{{ agent_port }}
+	}
+}
